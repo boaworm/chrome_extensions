@@ -2,16 +2,19 @@ const ATTR = 'data-ycf';
 const OVERLAY_CLASS = 'ycf-overlay';
 const PLAYER_OVERLAY_ID = 'ycf-player-overlay';
 const BADGE_CLASS = 'ycf-sub-badge';
+const BLOCKED_ATTR = 'data-ycf-blocked';
 
-let subThreshold = 10000;
+let subThreshold = 100000;
 let viewThreshold = 50000;
 let removeShorts = true;
+let blockedChannels = [];
 let watchPageDismissed = false;
 let watchPageVersion = 0;
 let lastWatchKey = null;
 
 async function loadSettings() {
-  const r = await chrome.storage.sync.get({ subThreshold: 10000, viewThreshold: 50000, removeShorts: true });
+  const r = await chrome.storage.sync.get({ subThreshold: 100000, viewThreshold: 50000, removeShorts: true, blockedChannels: [] });
+  blockedChannels = (r.blockedChannels || []).map(x => x.trim().toLowerCase()).filter(Boolean);
   subThreshold = r.subThreshold;
   viewThreshold = r.viewThreshold;
   removeShorts = r.removeShorts;
@@ -125,6 +128,52 @@ function getLookupUrl(card) {
   );
   if (channelAnchor) return normalizeChannelUrl(channelAnchor.href);
   return null;
+}
+
+// --- Blocklist ---
+
+// Blocklist entries:
+//   "/@handle" (leading slash) matches that channel's URL path exactly. These are
+//   what the "Block channel" menu item adds.
+//   anything else is a case-insensitive substring of the channel URL or name.
+function safeDecode(t) { try { return decodeURIComponent(t); } catch { return t; } }
+
+function channelPath(url) {
+  if (!url) return null;
+  try { return safeDecode(new URL(url, 'https://www.youtube.com').pathname).toLowerCase(); } catch { return null; }
+}
+
+function matchesBlocklist(url, name) {
+  if (blockedChannels.length === 0) return false;
+  const path = channelPath(url);
+  const text = `${safeDecode(url || '')}\n${name || ''}`.toLowerCase();
+  return blockedChannels.some(entry =>
+    entry.startsWith('/') ? entry === path : text.includes(entry));
+}
+
+function getCardChannelName(card) {
+  const el = card.querySelector('ytd-channel-name, .ytContentMetadataViewModelMetadataText, [class*="metadata-text"]');
+  return el ? el.textContent.trim() : '';
+}
+
+// --- Watched videos ---
+
+const WATCHED_PERCENT = 50;
+
+// Watched progress (0-100) from the red bar on the thumbnail, or null if none.
+// Old markup: ytd-thumbnail-overlay-resume-playback-renderer #progress with
+// style="width: 100%". New markup uses a view-model with "ProgressBar" in the
+// class name; the same inline width style is assumed there.
+function getWatchedPercent(card) {
+  const bars = card.querySelectorAll(
+    'ytd-thumbnail-overlay-resume-playback-renderer #progress, [class*="ProgressBar"][style*="width"], [class*="progress-bar"][style*="width"]'
+  );
+  let best = null;
+  for (const el of bars) {
+    const m = el.style.width.match(/([\d.]+)%/);
+    if (m) best = Math.max(best ?? 0, parseFloat(m[1]));
+  }
+  return best;
 }
 
 // --- Overlays ---
@@ -268,6 +317,112 @@ function applySubBadge(card, count) {
   console.log(`[YCF] badge ${text} placed ${placement.where} <${placement.el.tagName.toLowerCase()} class="${placement.el.className}">`);
 }
 
+// --- "Block channel" item in YouTube's three-dot menu ---
+
+const BLOCK_ITEM_ATTR = 'data-ycf-block-item';
+let lastCard = null;
+let lastCardTime = 0;
+
+// The menu popup is detached from the card it belongs to, so remember the last
+// card the user clicked inside (the click on its three-dot button).
+document.addEventListener('click', e => {
+  const card = e.target.closest?.(CARD_SELECTOR);
+  if (card) { lastCard = card; lastCardTime = Date.now(); }
+}, true);
+
+// Deepest element whose own text is exactly/matches `re`, within `root`.
+function findTextLeaf(root, re) {
+  for (const el of root.querySelectorAll('*')) {
+    if (el.children.length === 0 && re.test(el.textContent.trim()) && el.getClientRects().length > 0) return el;
+  }
+  return null;
+}
+
+// The menu item containing `leaf`: the child of the lowest ancestor that also
+// contains `siblingLeaf`.
+function itemOf(leaf, siblingLeaf) {
+  let el = leaf;
+  while (el.parentElement && !el.parentElement.contains(siblingLeaf)) el = el.parentElement;
+  return el.parentElement ? el : null;
+}
+
+async function addBlockedChannel(card) {
+  const path = channelPath(getLookupUrl(card));
+  if (!path) { console.warn('[YCF] block: no channel URL for card', card); return; }
+  const r = await chrome.storage.sync.get({ blockedChannels: [] });
+  const list = r.blockedChannels || [];
+  if (!list.some(x => x.trim().toLowerCase() === path)) {
+    list.push(path);
+    await chrome.storage.sync.set({ blockedChannels: list });
+  }
+  console.log('[YCF] blocked', path);
+}
+
+let lastDiag = '';
+function diag(msg, ...rest) {
+  if (msg === lastDiag) return;   // don't spam on every DOM mutation
+  lastDiag = msg;
+  console.log('[YCF menu]', msg, ...rest);
+}
+
+function injectBlockItem() {
+  const reportLeaf = findTextLeaf(document.body, /^Report$/i);
+  if (!reportLeaf) return;   // no menu open
+  const dontLeaf = findTextLeaf(document.body, /^Don.t\s+recommend\s+channel$/i);
+  if (!dontLeaf) { diag('Report found but no "Don\'t recommend channel" leaf', reportLeaf.parentElement); return; }
+  const dontItem = itemOf(dontLeaf, reportLeaf);
+  const reportItem = itemOf(reportLeaf, dontLeaf);
+  if (!dontItem || !reportItem) { diag('could not resolve menu items', dontItem, reportItem); return; }
+  if (dontItem.parentElement !== reportItem.parentElement) { diag('items have different parents', dontItem, reportItem); return; }
+  if (reportItem.parentElement.querySelector(`[${BLOCK_ITEM_ATTR}]`)) return;
+
+  const clone = dontItem.cloneNode(true);
+  clone.setAttribute(BLOCK_ITEM_ATTR, '');
+  const label = findTextLeaf(clone, /^Don.t recommend channel$/i) ||
+    [...clone.querySelectorAll('*')].find(el => /recommend channel/i.test(el.textContent) && el.children.length === 0);
+  if (label) label.textContent = 'YCF-Block channel';
+  clone.addEventListener('click', async e => {
+    e.preventDefault();
+    e.stopPropagation();
+    console.log('[YCF] Block channel clicked');
+    const card = lastCard && Date.now() - lastCardTime < 60_000 ? lastCard : null;
+    if (card) await addBlockedChannel(card);
+    else console.warn('[YCF] block: menu was not opened from a known card; only telling YouTube');
+    // Look up YouTube's item now: the menu is reused, so the element captured
+    // when this row was created may be stale.
+    const liveDontLeaf = findTextLeaf(document.body, /^Don.t\s+recommend\s+channel$/i);
+    const liveReportLeaf = findTextLeaf(document.body, /^Report$/i);
+    const liveItem = liveDontLeaf && liveReportLeaf ? itemOf(liveDontLeaf, liveReportLeaf) : null;
+    if (liveItem) liveItem.click();   // YouTube's own "Don't recommend channel"
+    else console.warn('[YCF] block: could not find "Don\'t recommend channel" to click');
+  }, true);
+  reportItem.insertAdjacentElement('afterend', clone);
+  console.log('[YCF] Block channel item added to menu');
+  // The popup is sized when it opens; ask YouTube to re-measure it so the extra
+  // row isn't clipped (opening DevTools did this as a side effect).
+  window.dispatchEvent(new Event('resize'));
+  setTimeout(() => window.dispatchEvent(new Event('resize')), 100);
+  setTimeout(() => {
+    const r = c => { const b = c.getBoundingClientRect(); return `${Math.round(b.x)},${Math.round(b.y)} ${Math.round(b.width)}x${Math.round(b.height)}`; };
+    const parent = reportItem.parentElement;
+    const cs = getComputedStyle(clone);
+    console.log('[YCF menu] diag', {
+      connected: clone.isConnected,
+      clone: r(clone), report: r(reportItem), dont: r(dontItem), parent: r(parent),
+      display: cs.display, visibility: cs.visibility, opacity: cs.opacity,
+      parentScroll: `${parent.scrollHeight}/${parent.clientHeight}`,
+      parentOverflow: getComputedStyle(parent).overflowY,
+      cloneHTML: clone.outerHTML.slice(0, 600),
+    });
+  }, 300);
+}
+
+let menuRaf = 0;
+new MutationObserver(() => {
+  if (menuRaf) return;
+  menuRaf = requestAnimationFrame(() => { menuRaf = 0; injectBlockItem(); });
+}).observe(document.body, { childList: true, subtree: true });
+
 // --- Processing ---
 
 async function processCard(card) {
@@ -277,6 +432,14 @@ async function processCard(card) {
   if (card.querySelector('a[href*="list="]')) return;
 
   const lookupUrl = getLookupUrl(card);
+
+  // Blocked channels and watched videos are hidden outright (content.css) and never looked up.
+  const watched = (getWatchedPercent(card) ?? 0) >= WATCHED_PERCENT;
+  const blocked = watched || matchesBlocklist(lookupUrl, getCardChannelName(card));
+  if (blocked) card.setAttribute(BLOCKED_ATTR, '');
+  else card.removeAttribute(BLOCKED_ATTR);
+  if (blocked) return;
+
   if (!lookupUrl) return;
 
   // Already processed for this channel + threshold. YouTube recycles card
@@ -330,6 +493,12 @@ async function processCard(card) {
 function processWatchPage() {
   if (window.location.pathname !== '/watch') { removePlayerOverlay(); lastWatchKey = null; return; }
   if (watchPageDismissed) return;
+
+  const ownerLink = document.querySelector(WATCH_CHANNEL_SELECTORS.join(', '));
+  if (ownerLink && matchesBlocklist(normalizeChannelUrl(ownerLink.href), ownerLink.textContent)) {
+    applyPlayerOverlay(['Blocked channel']);
+    return;
+  }
 
   const subCount = getWatchPageSubCount();
   const viewCount = getWatchPageViewCount();
@@ -386,6 +555,14 @@ window.addEventListener('yt-navigate-finish', async () => {
   resetAndProcess();
   setTimeout(processAll, 800);
   setTimeout(processAll, 2000);
+});
+
+// Re-evaluate everything when settings (e.g. the blocklist) change, including
+// changes synced from another browser.
+chrome.storage.onChanged.addListener(async (_changes, area) => {
+  if (area !== 'sync') return;
+  await loadSettings();
+  resetAndProcess();
 });
 
 async function init() {

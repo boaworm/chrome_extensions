@@ -69,6 +69,7 @@
       opacity: 0;
       transition: opacity 0.2s;
     }
+    textarea { width: 100%; box-sizing: border-box; background: #222; color: #eee; border: 1px solid #444; border-radius: 4px; padding: 6px; font: inherit; resize: vertical; }
     .saved.show { opacity: 1; }
   </style>
 </head>
@@ -85,6 +86,10 @@
   <div class="field-check">
     <input type="checkbox" id="removeShorts">
     <label for="removeShorts">Remove Shorts</label>
+  </div>
+  <div class="field">
+    <label for="blockedChannels">Blocked channels (one per line; text = substring match, /@handle = exact channel)</label>
+    <textarea id="blockedChannels" rows="5" placeholder="mrbeast"></textarea>
   </div>
   <button id="save">Save</button>
   <div class="saved" id="saved-msg">Saved — reload YouTube to apply</div>

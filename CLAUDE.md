@@ -22,3 +22,4 @@ This repo contains Chrome browser extensions built for personal productivity.
 - Each extension lives in its own subdirectory with its own `manifest.json`
 - Use Manifest V3 (the current Chrome extension standard)
 - Extensions are loaded unpacked during development via `chrome://extensions`
+- The user decides when to bump extension versions. Never change the `version` in a `manifest.json` unless explicitly asked.
