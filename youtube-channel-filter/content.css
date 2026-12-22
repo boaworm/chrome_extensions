@@ -1,5 +1,8 @@
 /* Blocked channels and watched videos: hidden entirely */
-[data-ycf-blocked] {
+/* Also hide the grid slot around a hidden card, otherwise the slot stays and
+   leaves a hole in the home feed grid. */
+[data-ycf-blocked],
+ytd-rich-item-renderer:has([data-ycf-blocked]) {
   display: none !important;
 }
 
@@ -93,16 +96,21 @@ ytd-compact-playlist-renderer {
   color: #fff;
 }
 
-/* Subscriber count badge next to channel name on cards */
+/* Subscriber count badge: top-left corner of the thumbnail */
 .ycf-sub-badge {
-  display: inline-block;
-  margin: 0 4px;
-  font-size: inherit;
-  color: var(--yt-spec-text-secondary, #aaa);
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  z-index: 101;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.8);
+  color: #fff;
+  font: 600 12px/1.5 Roboto, Arial, sans-serif;
   white-space: nowrap;
-  flex-shrink: 0;
+  pointer-events: none;
 }
-.ycf-sub-badge.ycf-sub-red    { color: #e53935; font-weight: 600; }
-.ycf-sub-badge.ycf-sub-orange { color: #fb8c00; font-weight: 600; }
-.ycf-sub-badge.ycf-sub-yellow { color: #f2b705; font-weight: 600; }
-.ycf-sub-badge.ycf-sub-green  { color: #43a047; font-weight: 600; }
+.ycf-sub-badge.ycf-sub-red    { color: #ff5252; }
+.ycf-sub-badge.ycf-sub-orange { color: #ffa726; }
+.ycf-sub-badge.ycf-sub-yellow { color: #ffd54f; }
+.ycf-sub-badge.ycf-sub-green  { color: #66bb6a; }

@@ -1,25 +1,28 @@
 const cache = new Map(); // channelUrl -> { count, timestamp }
 const CACHE_TTL_MS = 60 * 60 * 1000;
 
+const MULTIPLIERS = { K: 1e3, M: 1e6, B: 1e9, THOUSAND: 1e3, MILLION: 1e6, BILLION: 1e9 };
+
+// Handles "15.3M subscribers", "101 subscribers" and the spelled-out form used in
+// accessibility labels: "4.52 million subscribers".
 function parseSubscriberCount(text) {
   if (!text) return null;
-  const m = text.match(/([\d,.]+)\s*([KMBkmb]?)\s*subscriber/i);
+  const m = text.match(/([\d,.]+)\s*(thousand|million|billion|[KMB])?\s*subscriber/i);
   if (!m) return null;
   const num = parseFloat(m[1].replace(/,/g, ''));
-  const suffix = m[2].toUpperCase();
-  if (suffix === 'K') return Math.round(num * 1_000);
-  if (suffix === 'M') return Math.round(num * 1_000_000);
-  if (suffix === 'B') return Math.round(num * 1_000_000_000);
-  return Math.round(num);
+  return Math.round(num * (m[2] ? MULTIPLIERS[m[2].toUpperCase()] : 1));
 }
 
 // Find a subscriber string inside a header section. YouTube has used several shapes:
 //   "subscriberCountText":{..."simpleText":"15.3M subscribers"}   (c4TabbedHeaderRenderer)
 //   "metadataParts":[...{"text":{"content":"15.3M subscribers"}}]  (pageHeaderRenderer)
+//   "metadataParts":[...{"text":{"content":"10180"},"accessibilityLabel":"101 subscribers, 80 videos"}]
+//     (pageHeaderRenderer, seen Dec 2026: visible text is the numbers joined by icons)
 function findSubscriberTextInSection(section) {
   const patterns = [
     /"subscriberCountText":\{[^}]*?"simpleText":"([^"]+)"/,
     /"subscriberCountText":\{"accessibility":\{"accessibilityData":\{"label":"[^"]*"\}\},"simpleText":"([^"]+)"/,
+    /"accessibilityLabel":"([^"]*?subscribers?)/i,
     /"content":"([^"]*?subscribers?)"/i,
   ];
   for (const re of patterns) {

@@ -7,13 +7,15 @@ const BLOCKED_ATTR = 'data-ycf-blocked';
 let subThreshold = 100000;
 let viewThreshold = 50000;
 let removeShorts = true;
+let blockAI = true;
 let blockedChannels = [];
 let watchPageDismissed = false;
 let watchPageVersion = 0;
 let lastWatchKey = null;
 
 async function loadSettings() {
-  const r = await chrome.storage.sync.get({ subThreshold: 100000, viewThreshold: 50000, removeShorts: true, blockedChannels: [] });
+  const r = await chrome.storage.sync.get({ subThreshold: 100000, viewThreshold: 50000, removeShorts: true, blockAI: true, blockedChannels: [] });
+  blockAI = r.blockAI;
   blockedChannels = (r.blockedChannels || []).map(x => x.trim().toLowerCase()).filter(Boolean);
   subThreshold = r.subThreshold;
   viewThreshold = r.viewThreshold;
@@ -156,6 +158,29 @@ function getCardChannelName(card) {
   return el ? el.textContent.trim() : '';
 }
 
+// --- AI label ---
+
+// YouTube's "AI" badge. In the watch page data (Dec 2026) it is a
+// metadataBadgeRenderer with label "AI" and accessibility label
+// "AI: Content was made with AI". The DOM it renders to was not inspected, so
+// this matches on the aria-label or on a badge whose whole text is "AI".
+// Not seen in feed/search card data; the card check is a cheap guess.
+function hasAILabel(root) {
+  if (!root) return false;
+  if (root.querySelector('[aria-label^="AI:" i], [aria-label*="made with AI" i], [title*="made with AI" i]')) return true;
+  for (const el of root.querySelectorAll('ytd-badge-supported-renderer *, [class*="badge" i]')) {
+    if (el.children.length === 0 && el.textContent.trim() === 'AI' && !el.closest(`#${PLAYER_OVERLAY_ID}`)) return true;
+  }
+  return false;
+}
+
+function isWatchPageAI() {
+  const videoId = new URLSearchParams(window.location.search).get('v');
+  const flexy = document.querySelector('ytd-watch-flexy');
+  if (!flexy || !videoId || flexy.getAttribute('video-id') !== videoId) return false;
+  return hasAILabel(flexy.querySelector('ytd-watch-metadata'));
+}
+
 // --- Watched videos ---
 
 const WATCHED_PERCENT = 50;
@@ -200,7 +225,7 @@ function applyCardOverlay(thumbnail, failingReasons) {
 
 function removeCardOverlay(thumbnail) {
   thumbnail.querySelector(`.${OVERLAY_CLASS}`)?.remove();
-  thumbnail.style.position = '';
+  if (!thumbnail.querySelector(`.${BADGE_CLASS}`)) thumbnail.style.position = '';
 }
 
 function applyPlayerOverlay(failingReasons) {
@@ -243,46 +268,6 @@ function formatCount(n) {
   return String(n);
 }
 
-function isVisible(el) {
-  return el.getClientRects().length > 0 && !el.closest('[hidden]');
-}
-
-// Returns { el, where } describing where to insert the badge, or null.
-// Tries, in order: visible channel-name element, first part of the first
-// metadata row (new lockup cards), and finally right before the "N views" text.
-function getBadgePlacement(card) {
-  for (const el of card.querySelectorAll('ytd-channel-name')) {
-    if (isVisible(el)) return { el, where: 'afterend' };
-  }
-  // New lockup cards: "Channel ✓ · ▶ 1k · 2 hr ago" in one metadata row.
-  // Put the badge before the delimiter that precedes the views part, i.e. right
-  // after the channel name(s) and verified icon.
-  const row = card.querySelector('.ytContentMetadataViewModelMetadataRow, [class*="metadata-row"]');
-  if (row && isVisible(row)) {
-    const views = row.querySelector('[aria-label$=" views"], [aria-label$=" view"]');
-    if (views) {
-      let el = views;
-      while (el.previousElementSibling && !/Delimiter/i.test(el.previousElementSibling.className)) {
-        el = el.previousElementSibling;
-      }
-      const delim = el.previousElementSibling;
-      return delim ? { el: delim, where: 'beforebegin' } : { el, where: 'beforebegin' };
-    }
-    const first = row.querySelector('.ytContentMetadataViewModelMetadataText, [class*="metadata-text"]');
-    if (first) {
-      const next = first.nextElementSibling;
-      const afterIcon = next && /Icon/.test(next.className) && !/LeadingIcon/.test(next.className);
-      return { el: afterIcon ? next : first, where: 'afterend' };
-    }
-  }
-  for (const el of card.querySelectorAll('span, div, yt-formatted-string')) {
-    if (el.children.length === 0 && /^\s*[\d,.]+\s*[KMB]?\s+views?\s*$/i.test(el.textContent) && isVisible(el)) {
-      return { el, where: 'beforebegin' };
-    }
-  }
-  return null;
-}
-
 // Color tier for the badge.
 function subTier(count) {
   if (count < 10_000) return 'red';
@@ -297,24 +282,23 @@ function setBadgeTier(badge, count) {
   if (badge.className !== cls) badge.className = cls;
 }
 
+// The badge sits on the thumbnail's top-left corner. Putting it in the
+// channel/views text line made that line wrap and broke the card layout.
 function applySubBadge(card, count) {
-  const text = `[${formatCount(count)} sub]`;
+  const text = `${formatCount(count)} sub`;
   const existing = card.querySelector(`.${BADGE_CLASS}`);
   if (existing) {
     if (existing.textContent !== text) existing.textContent = text;
     setBadgeTier(existing, count);
     return;
   }
-  const placement = getBadgePlacement(card);
-  if (!placement) {
-    console.warn('[YCF] no place for sub badge on card', card.tagName, card);
-    return;
-  }
+  const thumbnail = getThumbnail(card);
+  if (!thumbnail) return;
+  if (getComputedStyle(thumbnail).position === 'static') thumbnail.style.position = 'relative';
   const badge = document.createElement('span');
   setBadgeTier(badge, count);
   badge.textContent = text;
-  placement.el.insertAdjacentElement(placement.where, badge);
-  console.log(`[YCF] badge ${text} placed ${placement.where} <${placement.el.tagName.toLowerCase()} class="${placement.el.className}">`);
+  thumbnail.appendChild(badge);
 }
 
 // --- "Block channel" item in YouTube's three-dot menu ---
@@ -433,9 +417,9 @@ async function processCard(card) {
 
   const lookupUrl = getLookupUrl(card);
 
-  // Blocked channels and watched videos are hidden outright (content.css) and never looked up.
+  // Blocked channels, AI-labelled and watched videos are hidden outright (content.css) and never looked up.
   const watched = (getWatchedPercent(card) ?? 0) >= WATCHED_PERCENT;
-  const blocked = watched || matchesBlocklist(lookupUrl, getCardChannelName(card));
+  const blocked = watched || (blockAI && hasAILabel(card)) || matchesBlocklist(lookupUrl, getCardChannelName(card));
   if (blocked) card.setAttribute(BLOCKED_ATTR, '');
   else card.removeAttribute(BLOCKED_ATTR);
   if (blocked) return;
@@ -497,6 +481,11 @@ function processWatchPage() {
   const ownerLink = document.querySelector(WATCH_CHANNEL_SELECTORS.join(', '));
   if (ownerLink && matchesBlocklist(normalizeChannelUrl(ownerLink.href), ownerLink.textContent)) {
     applyPlayerOverlay(['Blocked channel']);
+    return;
+  }
+
+  if (blockAI && isWatchPageAI()) {
+    applyPlayerOverlay(['Made with AI']);
     return;
   }
 
